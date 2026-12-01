@@ -1,36 +1,167 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import CustomSelect from "./CustomSelect.jsx";
+import Skeleton from "./Skeleton.jsx";
+import SpreadsheetUpload from "./SpreadsheetUpload.jsx";
 
 const CONTACT = { name: "Sangeetha", phone: "+91 9087654321" };
-const api = async (url, opts) => {
-  let r;
-  try {
-    r = await fetch(url, opts);
-  } catch (error) {
-    if (error instanceof TypeError) throw new Error("Unable to reach the server. Check your connection and try again.");
-    throw error;
+const BULK_UPLOAD_MAX_ROWS = 500;
+const BULK_UPLOAD_MAX_FILE_SIZE = 10 * 1024 * 1024;
+let accessToken = "";
+let refreshPromise = null;
+
+const api = async (url, opts = {}) => {
+  const { responseType, ...fetchOptions } = opts;
+  const authorizationHeader = Object.keys(opts.headers || {})
+    .find((name) => name.toLowerCase() === "authorization");
+  const request = async (retried) => {
+    const headers = { ...(opts.headers || {}) };
+    if (authorizationHeader && accessToken) headers[authorizationHeader] = `Bearer ${accessToken}`;
+
+    let response;
+    try {
+      response = await fetch(url, { ...fetchOptions, headers, credentials: "include" });
+    } catch (error) {
+      if (error instanceof TypeError) throw new Error("Unable to reach the server. Check your connection and try again.");
+      throw error;
+    }
+
+    if (response.ok && responseType === "blob") return response.blob();
+    let data;
+    try {
+      data = await response.json();
+    } catch {
+      data = {};
+    }
+    if (response.status === 401 && authorizationHeader && !retried) {
+      try {
+        await refreshAccessToken();
+      } catch (error) {
+        if (error.status !== 401) throw error;
+        window.dispatchEvent(new Event("mangalya:admin-session-expired"));
+        throw new Error("Your admin session has expired. Please sign in again.");
+      }
+      return request(true);
+    }
+    if (!response.ok) {
+      if (response.status === 401 && authorizationHeader) {
+        window.dispatchEvent(new Event("mangalya:admin-session-expired"));
+      }
+      const messages = {
+        400: "Please check the information and try again.",
+        401: "Your session has expired. Please sign in again.",
+        403: "You don't have permission to do that.",
+        404: "The requested information could not be found.",
+        409: "This change conflicts with existing information.",
+        429: "Too many requests. Please wait a moment and try again.",
+        500: "The server encountered an error. Please try again later.",
+        502: "The server is temporarily unavailable.",
+        503: "The service is temporarily unavailable.",
+      };
+      const message = response.status === 401 && authorizationHeader
+        ? "Your admin session has expired. Please sign in again."
+        : data.error || messages[response.status] || `Request failed (${response.status}). Please try again.`;
+      const error = new Error(message);
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  };
+  return request(false);
+};
+
+const refreshAccessToken = () => {
+  if (!refreshPromise) {
+    refreshPromise = api("/api/admin/refresh", { method: "POST" })
+      .then((session) => {
+        accessToken = session.token;
+        window.dispatchEvent(new CustomEvent("mangalya:access-token-refreshed", { detail: session }));
+        return session;
+      })
+      .finally(() => { refreshPromise = null; });
   }
-  let data;
+  return refreshPromise;
+};
+
+const parseBulkWorkbook = async (file, categories) => {
+  if (!/\.(xlsx|xls)$/i.test(file.name)) throw new Error("Choose an .xlsx or .xls file.");
+  if (file.size === 0) throw new Error("The selected spreadsheet is empty.");
+  if (file.size > BULK_UPLOAD_MAX_FILE_SIZE) throw new Error("The spreadsheet must be 10 MB or smaller.");
+
+  const XLSX = await import("@e965/xlsx");
+  let workbook;
   try {
-    data = await r.json();
+    workbook = XLSX.read(await file.arrayBuffer(), { type: "array", raw: false });
   } catch {
-    data = {};
+    throw new Error("Could not read this spreadsheet. Check that it is a valid .xlsx or .xls file.");
   }
-  if (!r.ok) {
-    const messages = {
-      400: "Please check the information and try again.",
-      401: "Your session has expired. Please sign in again.",
-      403: "You don't have permission to do that.",
-      404: "The requested information could not be found.",
-      409: "This change conflicts with existing information.",
-      429: "Too many requests. Please wait a moment and try again.",
-      500: "The server encountered an error. Please try again later.",
-      502: "The server is temporarily unavailable.",
-      503: "The service is temporarily unavailable.",
+  const sheetName = workbook.SheetNames[0];
+  if (!sheetName) throw new Error("The spreadsheet does not contain a worksheet.");
+  const sheet = workbook.Sheets[sheetName];
+  if (!sheet["!ref"]) throw new Error("The worksheet is empty.");
+  const range = XLSX.utils.decode_range(sheet["!ref"]);
+  if (range.e.r > BULK_UPLOAD_MAX_ROWS || range.e.c > 49) {
+    throw new Error("The worksheet must contain no more than 500 item rows and 50 columns.");
+  }
+  const matrix = XLSX.utils.sheet_to_json(sheet, {
+    header: 1,
+    defval: "",
+    raw: false,
+    blankrows: true,
+  });
+  if (matrix.length < 2) throw new Error("Add a header row and at least one item row.");
+
+  const normalizeHeader = (value) => String(value || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+  const headers = (matrix[0] || []).map(normalizeHeader);
+  const findColumn = (...names) => headers.findIndex((header) => names.includes(header));
+  const nameColumn = findColumn("name", "item", "itemname");
+  const categoryColumn = findColumn("category");
+  const imageColumn = findColumn("imageurl", "publicimageurl");
+  const descriptionColumn = findColumn("description");
+  if ([nameColumn, categoryColumn, imageColumn].some((column) => column < 0)) {
+    throw new Error("The first worksheet must have Name, Category, and Image URL columns.");
+  }
+
+  const categoriesByExactName = new Map(categories.map((category) => [category.name.trim(), category]));
+  const categoriesByLowercaseName = new Map();
+  categories.forEach((category) => {
+    const key = category.name.trim().toLowerCase();
+    if (!categoriesByLowercaseName.has(key)) categoriesByLowercaseName.set(key, category);
+  });
+  const rows = matrix.slice(1).map((cells, index) => {
+    const textAt = (column) => column < 0 ? "" : String(cells[column] ?? "").trim();
+    const name = textAt(nameColumn);
+    const categoryName = textAt(categoryColumn);
+    const imageUrl = textAt(imageColumn);
+    const description = textAt(descriptionColumn);
+    if (![name, categoryName, imageUrl, description].some(Boolean)) return null;
+
+    const errors = [];
+    const category = categoriesByExactName.get(categoryName)
+      || categoriesByLowercaseName.get(categoryName.toLowerCase());
+    if (!name) errors.push("Item name is required");
+    else if (name.length > 200) errors.push("Item name must be 200 characters or fewer");
+    if (!categoryName) errors.push("Category is required");
+    else if (!category) errors.push("Choose an existing category from the Category dropdown");
+    if (!imageUrl) errors.push("Image URL is required");
+    else if (imageUrl.length > 2048) errors.push("Image URL must be 2048 characters or fewer");
+    else if (!isHttpUrl(imageUrl)) errors.push("Enter a valid HTTP or HTTPS image URL");
+    if (description.length > 2000) errors.push("Description must be 2000 characters or fewer");
+
+    return {
+      rowNumber: index + 2,
+      name,
+      category: category?.name || categoryName,
+      categoryId: category?.id || "",
+      imageUrl,
+      description,
+      errors,
+      saved: false,
     };
-    throw new Error(data.error || messages[r.status] || `Request failed (${r.status}). Please try again.`);
-  }
-  return data;
+  }).filter(Boolean);
+
+  if (rows.length === 0) throw new Error("The spreadsheet has no item rows.");
+  if (rows.length > BULK_UPLOAD_MAX_ROWS) throw new Error("Upload no more than 500 item rows at a time.");
+  return rows;
 };
 
 function ToastViewport({ toasts, dismiss }) {
@@ -94,23 +225,6 @@ function Reveal({ children, className = "", style }) {
   return <div ref={ref} className={`reveal ${className}`} style={style}>{children}</div>;
 }
 
-function ProductSkeletons() {
-  return (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-5 lg:grid-cols-3 xl:grid-cols-4" role="status" aria-label="Loading products">
-      {Array.from({ length: 4 }, (_, index) => (
-        <div className="card product-skeleton" key={index} aria-hidden="true">
-          <div className="skeleton skeleton-image" />
-          <div className="skeleton-info">
-            <div className="skeleton skeleton-title" />
-            <div className="skeleton skeleton-action" />
-          </div>
-        </div>
-      ))}
-      <span className="sr-only">Loading products...</span>
-    </div>
-  );
-}
-
 function getCategoryIcon(name) {
   const category = name.toLowerCase();
   if (category.includes("coconut")) return "🥥";
@@ -148,13 +262,22 @@ function Modal({ onClose, children, wide }) {
   );
 }
 
-function ItemView({ item, onClose, onContact }) {
+function ItemView({ item, onClose, onContact, isWishlisted, onToggleWishlist }) {
   return (
     <Modal onClose={onClose} wide>
       <img className="big" src={item.imageUrl} alt={item.name} />
       <h2>{item.name}</h2>
       <p className="muted">{item.category}</p>
       {item.description && <p>{item.description}</p>}
+      <button
+        className={`btn small ghost wishlist-modal-toggle${isWishlisted ? " active" : ""}`}
+        type="button"
+        aria-pressed={isWishlisted}
+        onClick={() => onToggleWishlist(item)}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1.1-1.1a5.5 5.5 0 0 0-.1-7.8Z" /></svg>
+        {isWishlisted ? "Saved to wishlist" : "Add to wishlist"}
+      </button>
       <button className="btn" type="button" onClick={() => onContact(item)}>Contact Us</button>
     </Modal>
   );
@@ -171,6 +294,19 @@ function ContactDialog({ item, onClose }) {
       </div>
     </Modal>
   );
+}
+
+function readWishlist() {
+  try {
+    const saved = localStorage.getItem("mangalyaWishlist");
+    if (!saved) return [];
+    const ids = JSON.parse(saved);
+    if (!Array.isArray(ids)) throw new Error("Wishlist data must be an array");
+    return [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+  } catch (error) {
+    console.error("Could not load the saved wishlist.", error);
+    return [];
+  }
 }
 
 function Login({ onClose, onToken, notify }) {
@@ -472,6 +608,14 @@ function Admin({ token, isEnvAdmin, theme, onToggleTheme, onViewSite, items, ite
   });
   const [msg, setMsg] = useState("");
   const [editingItemId, setEditingItemId] = useState(null);
+  const [bulkFile, setBulkFile] = useState(null);
+  const [bulkParsing, setBulkParsing] = useState(false);
+  const [bulkRows, setBulkRows] = useState([]);
+  const [bulkError, setBulkError] = useState("");
+  const [bulkResult, setBulkResult] = useState(null);
+  const [bulkTemplateLoading, setBulkTemplateLoading] = useState(false);
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const [confirmBulkImport, setConfirmBulkImport] = useState(false);
   const set = (key) => (e) => setF({ ...f, [key]: e.target.value });
 
   useEffect(() => {
@@ -699,6 +843,120 @@ function Admin({ token, isEnvAdmin, theme, onToggleTheme, onViewSite, items, ite
     setMsg("");
   };
 
+  const parseBulkFile = async (file) => {
+    if (!file) return;
+    setBulkFile(file);
+    setBulkError("");
+    setBulkResult(null);
+    setBulkRows([]);
+    setBulkParsing(true);
+    try {
+      const parsedRows = await parseBulkWorkbook(file, categories);
+      setBulkRows(parsedRows);
+      const invalidRows = parsedRows.filter((row) => row.errors.length > 0).length;
+      notify(
+        `Spreadsheet checked: ${parsedRows.length} row${parsedRows.length === 1 ? "" : "s"}${invalidRows ? `, ${invalidRows} need correction` : " ready to preview"}.`,
+        invalidRows ? "warning" : "success",
+      );
+    } catch (error) {
+      setBulkRows([]);
+      setBulkError(error.message);
+      notify(error.message, "error");
+    } finally {
+      setBulkParsing(false);
+    }
+  };
+
+  const removeBulkFile = () => {
+    if (bulkParsing || bulkImporting) return;
+    setBulkFile(null);
+    setBulkRows([]);
+    setBulkError("");
+    setBulkResult(null);
+  };
+
+  const downloadBulkTemplate = async () => {
+    if (bulkTemplateLoading) return;
+    setBulkTemplateLoading(true);
+    setBulkError("");
+    try {
+      const blob = await api("/api/items/bulk-template", {
+        headers: { Authorization: `Bearer ${token}` },
+        responseType: "blob",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "mangalya-items-template.xlsx";
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      setBulkError(error.message);
+      notify(error.message, "error");
+    } finally {
+      setBulkTemplateLoading(false);
+    }
+  };
+
+  const importBulkItems = async () => {
+    if (bulkImporting) return;
+    const rowsToSave = bulkRows.filter((row) => row.errors.length === 0 && !row.saved);
+    if (!rowsToSave.length) return;
+    setBulkImporting(true);
+    setBulkError("");
+    try {
+      const result = await api("/api/items/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          items: rowsToSave.map(({ rowNumber, name, category, imageUrl, description }) => ({
+            rowNumber, name, category, imageUrl, description,
+          })),
+        }),
+      });
+      const failuresByRow = new Map(result.failures.map((failure) => [failure.rowNumber, failure.errors]));
+      const savingRowNumbers = new Set(rowsToSave.map((row) => row.rowNumber));
+      setBulkRows((current) => current.map((row) => {
+        if (!savingRowNumbers.has(row.rowNumber)) return row;
+        const errors = failuresByRow.get(row.rowNumber);
+        return errors ? { ...row, errors } : { ...row, saved: true };
+      }));
+      const validationFailureCount = bulkRows.filter((row) => row.errors.length > 0).length;
+      setBulkResult({
+        successCount: result.successCount,
+        failedCount: validationFailureCount + result.failedCount,
+      });
+      await reload();
+      notify(`Imported ${result.successCount} item${result.successCount === 1 ? "" : "s"}.`);
+    } catch (error) {
+      setBulkError(error.message);
+      notify(error.message, "error");
+    } finally {
+      setBulkImporting(false);
+      setConfirmBulkImport(false);
+    }
+  };
+
+  const exportFailedRows = async () => {
+    const failedRows = bulkRows.filter((row) => row.errors.length > 0);
+    if (!failedRows.length) return;
+    try {
+      const XLSX = await import("@e965/xlsx");
+      const worksheet = XLSX.utils.json_to_sheet(failedRows.map((row) => ({
+        Name: row.name,
+        Category: row.category,
+        "Image URL": row.imageUrl,
+        Description: row.description,
+        "Error reasons": row.errors.join("; "),
+      })));
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, "Failed rows");
+      XLSX.writeFile(workbook, "mangalya-failed-items.xlsx");
+    } catch (error) {
+      notify(error.message, "error");
+    }
+  };
+
   const categoryDeleteItems = categoryToDelete
     ? items.filter((item) => Number(item.categoryId) === categoryToDelete.id)
     : [];
@@ -706,8 +964,11 @@ function Admin({ token, isEnvAdmin, theme, onToggleTheme, onViewSite, items, ite
     ? categories.filter((category) => category.id !== categoryToDelete.id)
     : [];
   const selectedCategory = categories.find((category) => String(category.id) === f.categoryId);
+  const validBulkRowsCount = bulkRows.filter((row) => row.errors.length === 0 && !row.saved).length;
+  const failedBulkRowsCount = bulkRows.filter((row) => row.errors.length > 0).length;
   const activeSectionTitle = {
     item: editingItemId ? "Edit item" : "Create item",
+    bulk: "Bulk item import",
     items: "All items",
     category: "All categories",
     requests: "Admin requests",
@@ -743,6 +1004,7 @@ function Admin({ token, isEnvAdmin, theme, onToggleTheme, onViewSite, items, ite
         <nav className="admin-nav" aria-label="Admin sections">
           {[
             { id: "item", label: "Create item" },
+            { id: "bulk", label: "Bulk item import" },
             { id: "items", label: "All items" },
             { id: "category", label: "All categories" },
             ...(isEnvAdmin ? [{ id: "requests", label: "Admin account requests" }] : []),
@@ -758,7 +1020,7 @@ function Admin({ token, isEnvAdmin, theme, onToggleTheme, onViewSite, items, ite
               }}
             >
               <span className="admin-nav-icon" aria-hidden="true">
-                {tab === "item" ? "+" : tab === "items" ? "▦" : tab === "category" ? "☷" : "♙"}
+                {tab === "item" ? "+" : tab === "bulk" ? "⇧" : tab === "items" ? "▦" : tab === "category" ? "☷" : "♙"}
               </span>
               <span>{label}</span>
               {tab === "requests" && requests.some((request) => request.status === "pending") && (
@@ -921,6 +1183,98 @@ function Admin({ token, isEnvAdmin, theme, onToggleTheme, onViewSite, items, ite
               </aside>
             </div>
           )}
+          {activeTab === "bulk" && (
+            <section className="bulk-import" aria-labelledby="bulk-import-title">
+              <div className="bulk-import-heading">
+                <div>
+                  <h2 id="bulk-import-title">Bulk item import</h2>
+                  <p>Download the template, fill in each item, then upload it for validation and preview.</p>
+                </div>
+                <button className="btn small ghost" type="button" disabled={bulkTemplateLoading || categories.length === 0} onClick={downloadBulkTemplate}>
+                  {bulkTemplateLoading ? "Preparing..." : "Download Excel template"}
+                </button>
+              </div>
+              {categories.length === 0 && <p className="form-message" role="status">Create a category before importing items.</p>}
+              <p className="bulk-upload-label">Upload spreadsheet (.xlsx or .xls)</p>
+              <SpreadsheetUpload
+                file={bulkFile}
+                onFileSelect={parseBulkFile}
+                onFileRemove={removeBulkFile}
+                disabled={bulkParsing || bulkImporting}
+                parsing={bulkParsing}
+              />
+              <p className="muted bulk-help">Maximum 500 item rows and 10 MB per file. Required columns: Name, Category, and Image URL. Description is optional.</p>
+              {bulkImporting && (
+                <div className="spreadsheet-progress" role="status">
+                  <div className="spreadsheet-progress-copy">Importing {validBulkRowsCount} item{validBulkRowsCount === 1 ? "" : "s"}...</div>
+                  <div className="spreadsheet-progress-track" role="progressbar" aria-label="Importing items" aria-valuemin="0" aria-valuemax="100">
+                    <span />
+                  </div>
+                </div>
+              )}
+              {bulkError && <p className="form-message" role="alert">{bulkError}</p>}
+              {bulkResult && (
+                <div className="bulk-import-result" role="status">
+                  <strong>Import complete</strong>
+                  <span>{bulkResult.successCount} succeeded</span>
+                  <span>{bulkResult.failedCount} failed</span>
+                  {bulkResult.failedCount > 0 && <span>Export and correct the failed rows, then upload them again.</span>}
+                </div>
+              )}
+              {bulkRows.length > 0 && (
+                <>
+                  <div className="bulk-preview-heading">
+                    <div>
+                      <h3>Preview before saving</h3>
+                      <p>{bulkRows.length} rows checked: {validBulkRowsCount} ready, {failedBulkRowsCount} need correction.</p>
+                    </div>
+                    <div className="bulk-preview-actions">
+                      <button className="btn small ghost" type="button" disabled={failedBulkRowsCount === 0} onClick={exportFailedRows}>
+                        Export failed rows
+                      </button>
+                      <button className="btn small" type="button" disabled={validBulkRowsCount === 0 || bulkImporting || bulkParsing} onClick={() => setConfirmBulkImport(true)}>
+                        Import {validBulkRowsCount} valid item{validBulkRowsCount === 1 ? "" : "s"}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="bulk-preview-scroll" role="region" aria-label="Validated item preview" tabIndex={0}>
+                    <table className="bulk-preview-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Excel row</th>
+                          <th scope="col">Status</th>
+                          <th scope="col">Name</th>
+                          <th scope="col">Category</th>
+                          <th scope="col">Image URL</th>
+                          <th scope="col">Description</th>
+                          <th scope="col">Validation errors</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {bulkRows.map((row) => (
+                          <tr key={row.rowNumber} className={row.errors.length ? "bulk-row-invalid" : row.saved ? "bulk-row-saved" : ""}>
+                            <td>{row.rowNumber}</td>
+                            <td>{row.saved ? "Imported" : row.errors.length ? "Fix row" : "Ready"}</td>
+                            <td>{row.name || "—"}</td>
+                            <td>{row.category || "—"}</td>
+                            <td className="bulk-url-cell">{row.imageUrl || "—"}</td>
+                            <td>{row.description || "—"}</td>
+                            <td className="bulk-errors-cell">
+                              {row.errors.length ? (
+                                <ul className="bulk-row-errors">
+                                  {row.errors.map((error) => <li key={error}>{error}</li>)}
+                                </ul>
+                              ) : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </section>
+          )}
           {activeTab === "requests" && isEnvAdmin && (
             <section className="admin-requests" aria-label="Admin account requests">
               <div className="admin-requests-heading">
@@ -989,6 +1343,16 @@ function Admin({ token, isEnvAdmin, theme, onToggleTheme, onViewSite, items, ite
             busy={requestActionLoading}
             onCancel={() => setRequestToReject(null)}
             onConfirm={rejectRequest}
+          />
+        )}
+        {confirmBulkImport && (
+          <ConfirmDialog
+            title="Confirm item import"
+            message={`Import ${validBulkRowsCount} valid item${validBulkRowsCount === 1 ? "" : "s"} from this spreadsheet? Rows with validation errors will be skipped.`}
+            confirmLabel={`Import ${validBulkRowsCount} item${validBulkRowsCount === 1 ? "" : "s"}`}
+            busy={bulkImporting}
+            onCancel={() => setConfirmBulkImport(false)}
+            onConfirm={importBulkItems}
           />
         )}
         {activeTab === "items" && <Reveal>
@@ -1099,8 +1463,10 @@ function Admin({ token, isEnvAdmin, theme, onToggleTheme, onViewSite, items, ite
 
 export default function App() {
   const [theme, setTheme] = useState(localStorage.theme || "light");
-  const [token, setToken] = useState(localStorage.adminToken || "");
-  const [isEnvAdmin, setIsEnvAdmin] = useState(localStorage.adminIsEnvAdmin === "true");
+  const [token, setToken] = useState("");
+  const [isEnvAdmin, setIsEnvAdmin] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [initialDataLoading, setInitialDataLoading] = useState(true);
   const [toasts, setToasts] = useState([]);
   const [logoutPrompt, setLogoutPrompt] = useState(false);
   const [online, setOnline] = useState(() => navigator.onLine);
@@ -1111,7 +1477,9 @@ export default function App() {
   const [categoriesLoading, setCategoriesLoading] = useState(true);
   const [categoriesError, setCategoriesError] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("");
-  const [view, setView] = useState(() => localStorage.adminToken ? "admin" : "user");
+  const [view, setView] = useState("user");
+  const [showWishlist, setShowWishlist] = useState(false);
+  const [wishlistIds, setWishlistIds] = useState(readWishlist);
   const [login, setLogin] = useState(false);
   const [open, setOpen] = useState(null);
   const [contactItem, setContactItem] = useState(null);
@@ -1126,6 +1494,17 @@ export default function App() {
   }, []);
   const dismissToast = useCallback((id) => {
     setToasts((current) => current.filter((toast) => toast.id !== id));
+  }, []);
+  const expireSession = useCallback(() => {
+    accessToken = "";
+    setToken("");
+    setIsEnvAdmin(false);
+    setSelectedCategory("");
+    setShowWishlist(false);
+    setView("user");
+    setLogin(true);
+    setLogoutPrompt(false);
+    setAuthChecking(false);
   }, []);
 
   const reload = () => {
@@ -1150,9 +1529,54 @@ export default function App() {
       })
       .finally(() => setCategoriesLoading(false));
   };
-  useEffect(() => { reload(); }, []);
-  useEffect(() => { reloadCategories(); }, []);
+  useEffect(() => {
+    Promise.all([reload(), reloadCategories()]).finally(() => setInitialDataLoading(false));
+  }, []);
+  useEffect(() => {
+    localStorage.removeItem("adminToken");
+    localStorage.removeItem("adminIsEnvAdmin");
+  }, []);
+  useEffect(() => {
+    window.addEventListener("mangalya:admin-session-expired", expireSession);
+    return () => window.removeEventListener("mangalya:admin-session-expired", expireSession);
+  }, [expireSession]);
+  useEffect(() => {
+    const handleAccessTokenRefreshed = (event) => {
+      setToken(event.detail.token);
+      setIsEnvAdmin(event.detail.isEnvAdmin);
+    };
+    window.addEventListener("mangalya:access-token-refreshed", handleAccessTokenRefreshed);
+    return () => window.removeEventListener("mangalya:access-token-refreshed", handleAccessTokenRefreshed);
+  }, []);
+  useEffect(() => {
+    let active = true;
+    refreshAccessToken().then(({ token: refreshedToken, isEnvAdmin: refreshedEnvAdmin }) => {
+      if (!active) return;
+      setToken(refreshedToken);
+      setIsEnvAdmin(refreshedEnvAdmin);
+      setView("admin");
+    }).catch((error) => {
+      if (active && error.status !== 401) notify(error.message, "error");
+    }).finally(() => {
+      if (active) setAuthChecking(false);
+    });
+
+    return () => { active = false; };
+  }, [notify]);
   useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.theme = theme; }, [theme]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("mangalyaWishlist", JSON.stringify(wishlistIds));
+    } catch (error) {
+      console.error("Could not save the wishlist on this device.", error);
+      notify("Could not save your wishlist on this device.", "error");
+    }
+  }, [wishlistIds, notify]);
+  useEffect(() => {
+    if (itemsLoading || itemsError) return;
+    const itemIds = new Set(items.map((item) => item.id));
+    setWishlistIds((current) => current.filter((id) => itemIds.has(id)));
+  }, [items, itemsLoading, itemsError]);
   useEffect(() => {
     const handleOnline = () => {
       setOnline(true);
@@ -1171,45 +1595,85 @@ export default function App() {
   }, [notify]);
 
   const onToken = (t, envAdmin) => {
-    localStorage.adminToken = t;
-    localStorage.adminIsEnvAdmin = String(envAdmin);
+    accessToken = t;
     setToken(t);
     setIsEnvAdmin(envAdmin);
     setLogin(false);
     setView("admin");
+    setAuthChecking(false);
   };
-  const logout = () => {
-    localStorage.removeItem("adminToken");
-    localStorage.removeItem("adminIsEnvAdmin");
+  const logout = async () => {
+    let logoutError = null;
+    try {
+      await api("/api/admin/logout", { method: "POST" });
+    } catch (error) {
+      logoutError = error;
+    }
+    accessToken = "";
     setToken("");
     setIsEnvAdmin(false);
+    setAuthChecking(false);
     setSelectedCategory("");
+    setShowWishlist(false);
     setView("user");
     reloadCategories();
-    notify("You’ve been signed out.");
+    if (logoutError) {
+      notify(`Signed out on this device, but the server could not revoke the session: ${logoutError.message}`, "error");
+    } else {
+      notify("You’ve been signed out.");
+    }
   };
-  const confirmLogout = () => {
+  const confirmLogout = async () => {
     setLogoutPrompt(false);
-    logout();
+    await logout();
   };
   const adminClick = () => (token ? setView("admin") : setLogin(true));
-  const visibleItems = selectedCategory
-    ? items.filter((item) => item.category === selectedCategory)
-    : items;
+  const toggleWishlist = (item) => {
+    const isSaved = wishlistIds.includes(item.id);
+    setWishlistIds((current) => isSaved
+      ? current.filter((id) => id !== item.id)
+      : [...current, item.id]);
+    notify(isSaved ? `Removed ${item.name} from your wishlist.` : `Added ${item.name} to your wishlist.`);
+  };
+  const wishlistCount = wishlistIds.length;
+  const visibleItems = showWishlist
+    ? items.filter((item) => wishlistIds.includes(item.id))
+    : selectedCategory
+      ? items.filter((item) => item.category === selectedCategory)
+      : items;
+  const pageLoading = authChecking || initialDataLoading;
 
   return (
     <>
       <ToastViewport toasts={toasts} dismiss={dismissToast} />
       {!online && <div className="offline-indicator" role="status">You’re offline</div>}
+      {pageLoading ? (
+        <Skeleton variant={view === "admin" && token ? "admin" : "page"} />
+      ) : (
+      <>
       {view !== "admin" && <header className="top px-3 py-2 sm:px-5">
         <button className="brand" onClick={() => {
           if (view === "admin") reloadCategories();
           setSelectedCategory("");
+          setShowWishlist(false);
           setView("user");
         }}>
           <img src={theme === "dark" ? "/mangalya-logo-light.png" : "/mangalya-logo-light.png"} alt="" /><span className="text-xl sm:text-2xl">Mangalya</span>
         </button>
         <div className="actions">
+          <button
+            className={`icon wishlist-nav${showWishlist ? " active" : ""}`}
+            aria-label={`Wishlist, ${wishlistCount} ${wishlistCount === 1 ? "item" : "items"}`}
+            title="Wishlist"
+            aria-pressed={showWishlist}
+            onClick={() => {
+              setShowWishlist((current) => !current);
+              setSelectedCategory("");
+            }}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1.1-1.1a5.5 5.5 0 0 0-.1-7.8Z" /></svg>
+            {wishlistCount > 0 && <span className="wishlist-count">{wishlistCount}</span>}
+          </button>
           <button className="icon" aria-label="Toggle theme" onClick={() => setTheme(theme === "light" ? "dark" : "light")}>
             {theme === "light" ? "☾" : "☀"}
           </button>
@@ -1218,7 +1682,6 @@ export default function App() {
           </button>
         </div>
       </header>}
-
       {view === "admin" && token ? (
         <div className="page-transition" key="admin">
           <Admin
@@ -1228,6 +1691,7 @@ export default function App() {
             onToggleTheme={() => setTheme((current) => current === "light" ? "dark" : "light")}
             onViewSite={() => {
               setSelectedCategory("");
+              setShowWishlist(false);
               setView("user");
             }}
             items={items}
@@ -1241,7 +1705,7 @@ export default function App() {
         </div>
       ) : (
         <main className="wrap page-transition w-full px-2 sm:px-3 lg:px-4" key="user">
-          <section className="hero w-full">
+          {!showWishlist && <section className="hero w-full">
             <a className="hero-link" href="#collections" aria-label="Explore collections">
               <img
                 className={`hero-banner${bannerReadyTheme === theme ? " is-loaded" : ""}`}
@@ -1254,8 +1718,8 @@ export default function App() {
                 onError={() => setBannerReadyTheme(theme)}
               />
             </a>
-          </section>
-          <Reveal className="category-reveal">
+          </section>}
+          {!showWishlist && <Reveal className="category-reveal">
             <section className="category-section" aria-label="Shop by category">
               <div className="category-list">
                 {categoriesLoading ? (
@@ -1297,17 +1761,39 @@ export default function App() {
                 )}
               </div>
             </section>
-          </Reveal>
+          </Reveal>}
           <div id="collections">
+            {showWishlist && (
+              <div className="wishlist-heading">
+                <span className="wishlist-heading-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1.1-1.1a5.5 5.5 0 0 0-.1-7.8Z" /></svg>
+                </span>
+                <div className="wishlist-heading-copy">
+                  <p className="wishlist-kicker">{wishlistCount} SAVED {wishlistCount === 1 ? "FAVORITE" : "FAVORITES"}</p>
+                  <h1>My Wishlist</h1>
+                  <span>Keep the pieces you love close by.</span>
+                </div>
+                <button className="btn small ghost wishlist-browse" type="button" onClick={() => setShowWishlist(false)}>
+                  Explore collection <span aria-hidden="true">→</span>
+                </button>
+              </div>
+            )}
             {itemsLoading ? (
-              <ProductSkeletons />
+              <Skeleton variant="products" />
             ) : itemsError ? (
               <div className="load-error center" role="alert">
                 <p>Products couldn&apos;t be loaded: {itemsError}</p>
                 <button className="btn small" type="button" onClick={reload}>Try again</button>
               </div>
             ) : visibleItems.length === 0 ? (
-              selectedCategory ? (
+              showWishlist ? (
+                <div className="empty-state public-empty-state">
+                  <span aria-hidden="true">♡</span>
+                  <strong>Your wishlist is empty</strong>
+                  <p>Save products you love and find them here later.</p>
+                  <button className="btn small" type="button" onClick={() => setShowWishlist(false)}>Browse products</button>
+                </div>
+              ) : selectedCategory ? (
                 <div className="muted center category-empty">
                   <p>No items in {selectedCategory} yet.</p>
                   <button className="btn small" type="button" onClick={() => setSelectedCategory("")}>View all items</button>
@@ -1320,6 +1806,15 @@ export default function App() {
                 {visibleItems.map((it, index) => (
                   <Reveal key={it.id} style={{ "--reveal-delay": `${Math.min(index, 5) * 70}ms` }}>
                     <article className="card product-card">
+                      <button
+                        className={`wishlist-toggle${wishlistIds.includes(it.id) ? " active" : ""}`}
+                        type="button"
+                        aria-label={wishlistIds.includes(it.id) ? `Remove ${it.name} from wishlist` : `Add ${it.name} to wishlist`}
+                        aria-pressed={wishlistIds.includes(it.id)}
+                        onClick={() => toggleWishlist(it)}
+                      >
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8l1.1 1.1L12 21l7.8-7.5 1.1-1.1a5.5 5.5 0 0 0-.1-7.8Z" /></svg>
+                      </button>
                       <button className="product-card-details" type="button" onClick={() => setOpen(it)}>
                         <img src={it.imageUrl} alt={it.name} loading="lazy" />
                         <span className="product-card-name">{it.name}</span>
@@ -1335,8 +1830,18 @@ export default function App() {
           </div>
         </main>
       )}
+      </>
+      )}
 
-      {open && <ItemView item={open} onClose={() => setOpen(null)} onContact={(item) => { setOpen(null); setContactItem(item); }} />}
+      {open && (
+        <ItemView
+          item={open}
+          onClose={() => setOpen(null)}
+          onContact={(item) => { setOpen(null); setContactItem(item); }}
+          isWishlisted={wishlistIds.includes(open.id)}
+          onToggleWishlist={toggleWishlist}
+        />
+      )}
       {contactItem && <ContactDialog item={contactItem} onClose={() => setContactItem(null)} />}
       {login && <Login onClose={() => setLogin(false)} onToken={onToken} notify={notify} />}
       {logoutPrompt && (
